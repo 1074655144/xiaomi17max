@@ -1,21 +1,23 @@
-name: xnu26-verify
+name: xnu26-clean-baseline
 
 # Standalone verification: can the iOS 26 era XNU (xnu-12377.121.6,
 # macOS 26.5) be compiled from public Apple source on GitHub CI?
-# Uses blacktop/darwin-xnu-build at its current main so KDK 26.5 and the
-# matching xnu tag are fetched automatically. Does NOT touch xnu.yml
-# (the iOS 16 / xnu-8796 PANDORA kernel) or any device-specific data.
+# Both Apple XNU and build tooling are pinned. Four reviewed build-time
+# compatibility files are selected in addition to build.sh's SDK/MIG wiring.
+# This VMAPPLE/KDK baseline verifies the cloud toolchain, not byron support.
 
 on:
   workflow_dispatch:
-    inputs:
-      macos_version:
-        description: macOS release whose XNU to build (26.5 = xnu-12377.121.6)
-        default: "26.5"
-      kernel_config:
-        description: RELEASE / DEVELOPMENT
-        default: DEVELOPMENT
-  # no push trigger: run by hand only
+  push:
+    branches: [ci/xnu26-clean-12377]
+    paths: [.github/workflows/xnu26.yml]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 concurrency:
   group: xnu26-${{ github.ref }}
@@ -23,60 +25,150 @@ concurrency:
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
-  MACOS_VERSION: ${{ inputs.macos_version || '26.5' }}
-  KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+  DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+  XNU_COMMIT: ac9718fb1af618d5ce8678d0dc6e8a58f252216f
+  MACOS_VERSION: "26.5"
+  KERNEL_CONFIG: DEVELOPMENT
   MACHINE_CONFIG: VMAPPLE
 
 jobs:
   build:
-    # xnu-12377 needs the macOS 26 SDK/KDK -> Xcode 26. The macOS 15 Arm64
-    # image ships Xcode 26.1.1 (aliased as Xcode_26.1.app) and, unlike
-    # macos-latest/macos-26-arm64, gets a runner in this account promptly.
-    runs-on: macos-15
+    # The current macos-26 Arm64 image includes Xcode 26.1 through 26.6 and
+    # the macOS 26.5 SDK. macos-15 was previously canceled before runner assignment.
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Fetch build script
         run: |
           git init -q dxb
-          git -C dxb fetch -q --depth 1 "$DXB_REPO" main
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
           git -C dxb checkout -q FETCH_HEAD
-          git -C dxb log -1 --oneline
+          test "$(git -C dxb rev-parse HEAD)" = "$DXB_SHA"
+          git -C dxb log -1 --format='Build tooling: %H %s'
 
-      - name: Deps + Xcode 26.1
+      - name: Fetch pinned official XNU source
+        run: |
+          git init -q dxb/xnu
+          git -C dxb/xnu remote add origin https://github.com/apple-oss-distributions/xnu.git
+          git -C dxb/xnu fetch -q --depth 1 origin tag xnu-12377.121.6
+          git -C dxb/xnu checkout -q --detach refs/tags/xnu-12377.121.6
+          test "$(git -C dxb/xnu rev-parse HEAD)" = "$XNU_COMMIT"
+          test -z "$(git -C dxb/xnu status --porcelain)"
+          git -C dxb/xnu rev-parse HEAD 'HEAD^{tree}' | tee xnu-source-revision.txt
+
+      - name: Select reviewed build compatibility patches
+        run: |
+          # An explicit 26.5 directory prevents build.sh's blanket 26.0 fallback.
+          # No VMAPPLE BTI/PAC/runtime workarounds or old device patch series.
+          mkdir dxb/patches/26.5
+          for name in 00_setup_coreentitlements.sh add_iboot_header.patch dsymutil_no_process_substitution.patch simplify_san_lipo.patch; do
+            cp "dxb/patches/26.0/$name" dxb/patches/26.5/
+          done
+          for patch in dxb/patches/26.5/*.patch; do
+            git -C dxb/xnu apply --check "$(pwd)/$patch"
+          done
+          shasum -a 256 dxb/patches/26.5/* > selected-build-patches.sha256
+
+      - name: Dependencies and fixed Xcode 26.6
         run: |
           brew install jq gum bash cmake ninja
-          brew tap blacktop/tap || true
-          brew trust blacktop/tap 2>/dev/null || true
-          brew install blacktop/tap/ipsw || true
-          XC=/Applications/Xcode_26.1.app
-          if [ ! -d "$XC" ]; then XC=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1); fi
+          command -v xcodes
+          XC=/Applications/Xcode_26.6.app
+          test -d "$XC/Contents/Developer"
           echo "Using Xcode: $XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
-          xcodebuild -version
-          sw_vers
+          {
+            xcodebuild -version
+            sw_vers
+            xcrun --sdk macosx --show-sdk-version
+            xcrun clang --version
+          } | tee xcode-info.txt
 
       - name: Build XNU 12377 (VMAPPLE)
         working-directory: dxb
         run: |
-          MACOS_VERSION="$MACOS_VERSION" \
-          KERNEL_CONFIG="$KERNEL_CONFIG" \
-          MACHINE_CONFIG="$MACHINE_CONFIG" \
-          bash -x build.sh
+          set -o pipefail
+          set +e
+          bash build.sh 2>&1 | tee ../xnu26-build.log
+          result=("${PIPESTATUS[@]}")
+          set -e
+          printf 'BUILD_EXIT=%s\nTEE_EXIT=%s\n' "${result[0]}" "${result[1]}" | tee ../xnu26-exit-status.txt
+          test "${result[0]}" -eq 0
+          test "${result[1]}" -eq 0
+          test -s fakeroot/System/Library/Kernels/kernel.development.vmapple
+
+      - name: Verify selected patches actually applied
+        run: |
+          for patch in dxb/patches/26.5/*.patch; do
+            git -C dxb/xnu apply --reverse --check "$(pwd)/$patch"
+          done
+          git -C dxb/xnu diff --name-only > changed-source-paths.txt
+          while IFS= read -r path; do
+            case "$path" in
+              bsd/sys/make_symbol_aliasing.sh|libsyscall/Libsyscall.xcconfig|makedefs/MakeInc.def|makedefs/MakeInc.cmd|makedefs/MakeInc.kernel|makedefs/MakeInc.san) ;;
+              *) echo "Unexpected tracked source change: $path"; exit 1 ;;
+            esac
+          done < changed-source-paths.txt
+          git -C dxb/xnu ls-files --others --exclude-standard > added-source-paths.txt
+          while IFS= read -r path; do
+            case "$path" in
+              EXTERNAL_HEADERS/CoreEntitlements/V2/*|EXTERNAL_HEADERS/iBoot/boot_args_abi.h) ;;
+              *) echo "Unexpected untracked source addition: $path"; exit 1 ;;
+            esac
+          done < added-source-paths.txt
 
       - name: Collect
         if: always()
         run: |
           mkdir -p out
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          cp xnu-source-revision.txt out/ 2>/dev/null || true
+          cp xnu26-build.log out/ 2>/dev/null || true
+          cp xnu26-exit-status.txt out/ 2>/dev/null || true
+          cp xcode-info.txt out/ 2>/dev/null || true
+          cp selected-build-patches.sha256 out/ 2>/dev/null || true
+          cp changed-source-paths.txt out/ 2>/dev/null || true
+          cp added-source-paths.txt out/ 2>/dev/null || true
+          {
+            echo "Target: clean Apple XNU 12377.121.6 baseline"
+            echo "Machine configuration: ${MACHINE_CONFIG} (VMAPPLE; not byron)"
+            echo "XNU commit: ${XNU_COMMIT}"
+            echo "Build tooling commit: ${DXB_SHA}"
+            echo "Kernel config: ${KERNEL_CONFIG}"
+            echo "CI revision: ${GITHUB_SHA}"
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "KDK supplies closed VMAPPLE platform, pmap and boot objects."
+            echo "Not a source-built Qualcomm platform or a byron boot candidate."
+          } > out/BUILD-METADATA.txt
+          if [ -d dxb/xnu ]; then
+            git -C dxb/xnu diff --binary > out/xnu-build-patches.diff || true
+            git -C dxb/xnu status --short > out/xnu-source-status.txt || true
+            # Imported KDK headers are fingerprinted, not redistributed.
+            find dxb/xnu/EXTERNAL_HEADERS/CoreEntitlements dxb/xnu/EXTERNAL_HEADERS/iBoot -type f -exec shasum -a 256 {} + > out/added-header-hashes.txt 2>/dev/null || true
+          fi
+          for dep in bootstrap_cmds dtrace AvailabilityVersions Libsystem libplatform libdispatch; do
+            if [ -d "dxb/$dep/.git" ]; then
+              echo "$dep $(git -C "dxb/$dep" rev-parse HEAD)" >> out/oss-dependencies.txt
+            fi
+          done
+          find dxb/build/xnu.obj -name '*.linkarchives' -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; > out/kernel-link-archives.txt 2>/dev/null || true
+          if [ -d /Library/Developer/KDKs/KDK_26.5_25F71.kdk/System/Library/KernelSupport ]; then
+            xcrun ar -t /Library/Developer/KDKs/KDK_26.5_25F71.kdk/System/Library/KernelSupport/libVMAPPLE.os.DEVELOPMENT.a > out/kdk-platform-members.txt
+          fi
           ls -lah out
-          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+          if [ -s out/kernel.development.vmapple ]; then
+            (cd out && shasum -a 256 kernel.development.vmapple > SHA256SUMS)
+          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu26-kernel
+          name: xnu26-clean-baseline
           path: out/
+          retention-days: 14
           if-no-files-found: warn
