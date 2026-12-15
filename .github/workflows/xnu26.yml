@@ -1,18 +1,19 @@
-name: xnu26-clean-baseline
+name: xnu26-vmapple-source-diagnostic
 
 # Standalone verification: can the iOS 26 era XNU (xnu-12377.121.6,
 # macOS 26.5) be compiled from public Apple source on GitHub CI?
 # Both Apple XNU and build tooling are pinned. Four reviewed build-time
 # compatibility files are selected in addition to build.sh's SDK/MIG wiring.
-# This VMAPPLE/KDK baseline verifies the cloud toolchain, not byron support.
+# VMAPPLE is used only to expose public source-platform gaps, not to verify byron.
 
 on:
   workflow_dispatch:
   push:
     branches:
-      - ci/xnu26-clean-12377
-      - ci/xnu26-clean-12377-observe
-    paths: [.github/workflows/xnu26.yml]
+      - ci/xnu26-native-source-probe
+    paths:
+      - .github/workflows/xnu26.yml
+      - .github/probes/vmapple-source-platform.patch
 
 permissions:
   contents: read
@@ -22,7 +23,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: xnu26-${{ github.ref }}
+  group: xnu26-native-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -70,6 +71,7 @@ jobs:
           for name in 00_setup_coreentitlements.sh add_iboot_header.patch dsymutil_no_process_substitution.patch simplify_san_lipo.patch; do
             cp "dxb/patches/26.0/$name" dxb/patches/26.5/
           done
+          cp .github/probes/vmapple-source-platform.patch dxb/patches/26.5/10_vmapple_source_platform.patch
           for patch in dxb/patches/26.5/*.patch; do
             git -C dxb/xnu apply --check "$(pwd)/$patch"
           done
@@ -148,7 +150,7 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-      - name: Prepare OSS dependencies and build XNU 12377 (VMAPPLE)
+      - name: Prepare OSS dependencies and build VMAPPLE source diagnostic
         working-directory: dxb
         run: |
           set -o pipefail
@@ -169,7 +171,7 @@ jobs:
           git -C dxb/xnu diff --name-only > changed-source-paths.txt
           while IFS= read -r path; do
             case "$path" in
-              bsd/sys/make_symbol_aliasing.sh|libsyscall/Libsyscall.xcconfig|makedefs/MakeInc.def|makedefs/MakeInc.cmd|makedefs/MakeInc.kernel|makedefs/MakeInc.san) ;;
+              bsd/sys/make_symbol_aliasing.sh|config/MASTER.arm64.MacOSX|libsyscall/Libsyscall.xcconfig|makedefs/MakeInc.def|makedefs/MakeInc.cmd|makedefs/MakeInc.kernel|makedefs/MakeInc.san) ;;
               *) echo "Unexpected tracked source change: $path"; exit 1 ;;
             esac
           done < changed-source-paths.txt
@@ -192,16 +194,22 @@ jobs:
           cp selected-build-patches.sha256 out/ 2>/dev/null || true
           cp changed-source-paths.txt out/ 2>/dev/null || true
           cp added-source-paths.txt out/ 2>/dev/null || true
+          find dxb/build/xnu.obj -type f \( -name '*.filelist' -o -name '*.linkarchives' -o -name 'config.h' -o -name 'meta_features.h' -o -name 'Makefile' -o -name '*.cmd' \) -print > out/generated-probe-files.txt 2>/dev/null || true
+          if [ -s out/generated-probe-files.txt ]; then
+            tar -czf out/generated-probe-config-and-filelists.tar.gz -T out/generated-probe-files.txt || true
+          fi
+          grep -R -nE 'NOS_ARM_ASM|NOS_ARM_PMAP|CONFIG_PMAP_PPL|CONFIG_SPTM' dxb/build/xnu.obj > out/probe-config-options.txt 2>/dev/null || true
+          shasum -a 256 .github/probes/vmapple-source-platform.patch > out/source-probe-patch.sha256 2>/dev/null || true
           {
-            echo "Target: clean Apple XNU 12377.121.6 baseline"
-            echo "Machine configuration: ${MACHINE_CONFIG} (VMAPPLE; not byron)"
+            echo "Target: Apple XNU 12377.121.6 VMAPPLE source-platform diagnostic"
+            echo "Machine configuration: ${MACHINE_CONFIG} (diagnostic only; not byron)"
             echo "XNU commit: ${XNU_COMMIT}"
             echo "Build tooling commit: ${DXB_SHA}"
             echo "Kernel config: ${KERNEL_CONFIG}"
             echo "CI revision: ${GITHUB_SHA}"
             echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            echo "KDK supplies closed VMAPPLE platform, pmap and boot objects."
-            echo "Not a source-built Qualcomm platform or a byron boot candidate."
+            echo "Probe selects NOS arm assembly and traditional pmap sources, and omits VMAPPLE platform archive force-load."
+            echo "May still use SDK/KDK headers and other Apple runtime objects. Not a Qualcomm platform or byron boot candidate."
           } > out/BUILD-METADATA.txt
           if [ -d dxb/xnu ]; then
             git -C dxb/xnu diff --binary > out/xnu-build-patches.diff || true
@@ -226,7 +234,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu26-clean-baseline-observe-${{ github.run_id }}
+          name: xnu26-vmapple-source-diagnostic-${{ github.run_id }}
           path: out/
           retention-days: 14
           if-no-files-found: warn

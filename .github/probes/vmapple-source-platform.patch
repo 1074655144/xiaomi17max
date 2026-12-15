@@ -1,0 +1,30 @@
+diff --git a/config/MASTER.arm64.MacOSX b/config/MASTER.arm64.MacOSX
+--- a/config/MASTER.arm64.MacOSX
++++ b/config/MASTER.arm64.MacOSX
+@@ -14,7 +14,9 @@
+ #  Standard Apple OS Configurations:
+ #  -------- ----- -- ---------------
+ #
+-#if MASTER_CONFIG_ENABLE_EXCLAVES
++#if SOC_CONFIG_vmapple
++#  ARM_EXTRAS_BASE = [ config_pmap_ppl nos_arm_asm nos_arm_pmap ]
++#elif MASTER_CONFIG_ENABLE_EXCLAVES
+ #  ARM_EXTRAS_BASE = [ config_sptm config_sptm_iommu config_exclaves ]
+ #elif MASTER_CONFIG_ENABLE_SPTM
+ #  ARM_EXTRAS_BASE = [ config_sptm config_sptm_iommu ]
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -1151,8 +1151,11 @@ LD_KERNEL_LIBS	   = -lcc_kext
+ LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel
+ 
+ # Link binary support library
+ ifneq ($(CURRENT_MACHINE_CONFIG),NONE)
+-        LDFLAGS_KERNEL_ONLY += -rdynamic -Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
++        LDFLAGS_KERNEL_ONLY += -rdynamic
++ifneq ($(CURRENT_MACHINE_CONFIG),VMAPPLE)
++        LDFLAGS_KERNEL_ONLY += -Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
++endif
+ endif
+ 
+ #
