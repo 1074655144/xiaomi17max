@@ -33,9 +33,9 @@ env:
 
 jobs:
   build:
-    # The current macos-26 Arm64 image includes Xcode 26.1 through 26.6 and
-    # the macOS 26.5 SDK. macos-15 was previously canceled before runner assignment.
-    runs-on: macos-26
+    # The Intel macOS 26 image also includes Xcode 26.6 / macOS 26.5 SDK.
+    # Cross-compile arm64e here while the Arm64 hosted-runner queue is unassigned.
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
