@@ -9,7 +9,9 @@ name: xnu26-clean-baseline
 on:
   workflow_dispatch:
   push:
-    branches: [ci/xnu26-clean-12377]
+    branches:
+      - ci/xnu26-clean-12377
+      - ci/xnu26-clean-12377-observe
     paths: [.github/workflows/xnu26.yml]
 
 permissions:
@@ -21,7 +23,7 @@ defaults:
 
 concurrency:
   group: xnu26-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
@@ -73,10 +75,28 @@ jobs:
           done
           shasum -a 256 dxb/patches/26.5/* > selected-build-patches.sha256
 
-      - name: Dependencies and fixed Xcode 26.6
+      - name: Runner inventory and fixed Xcode 26.6
+        timeout-minutes: 5
         run: |
-          brew install jq gum bash cmake ninja
-          command -v xcodes
+          mkdir -p out
+          {
+            date -u '+UTC %Y-%m-%dT%H:%M:%SZ'
+            uname -a
+            sw_vers
+            printf 'BASH_VERSION=%s\n' "$BASH_VERSION"
+            brew --version
+            for tool in jq gum xcodes cmake ninja; do
+              if command -v "$tool" >/dev/null 2>&1; then
+                printf '%s path: %s\n' "$tool" "$(command -v "$tool")"
+                case "$tool" in
+                  xcodes) xcodes version 2>&1 || true ;;
+                  *) "$tool" --version 2>&1 || true ;;
+                esac
+              else
+                printf '%s: missing\n' "$tool"
+              fi
+            done
+          } | tee out/tool-inventory.txt
           XC=/Applications/Xcode_26.6.app
           test -d "$XC/Contents/Developer"
           echo "Using Xcode: $XC"
@@ -84,12 +104,51 @@ jobs:
           sudo xcode-select -s "$XC"
           {
             xcodebuild -version
-            sw_vers
             xcrun --sdk macosx --show-sdk-version
             xcrun clang --version
-          } | tee xcode-info.txt
+          } | tee out/xcode-info.txt
 
-      - name: Build XNU 12377 (VMAPPLE)
+      - name: Install missing build tools
+        timeout-minutes: 15
+        run: |
+          mkdir -p out
+          required=(jq gum xcodes cmake ninja)
+          missing=()
+          for tool in "${required[@]}"; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing+=("$tool")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            printf 'Installing missing tools: %s\n' "${missing[*]}"
+            set +e
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "${missing[@]}" 2>&1 | tee out/deps-install.log
+            result=("${PIPESTATUS[@]}")
+            set -e
+            printf 'BREW_INSTALL_EXIT=%s\nTEE_EXIT=%s\n' "${result[0]}" "${result[1]}" | tee -a out/deps-install.log
+            test "${result[0]}" -eq 0
+            test "${result[1]}" -eq 0
+          else
+            echo 'All required tools already exist; Homebrew install skipped.' | tee out/deps-install.log
+          fi
+          for tool in "${required[@]}"; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Required tool missing after install: $tool"
+              exit 1
+            fi
+            test -x "$(command -v "$tool")"
+          done
+
+      - name: Upload runner and dependency diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu26-dependency-diagnostics-${{ github.run_id }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Prepare OSS dependencies and build XNU 12377 (VMAPPLE)
         working-directory: dxb
         run: |
           set -o pipefail
@@ -130,7 +189,6 @@ jobs:
           cp xnu-source-revision.txt out/ 2>/dev/null || true
           cp xnu26-build.log out/ 2>/dev/null || true
           cp xnu26-exit-status.txt out/ 2>/dev/null || true
-          cp xcode-info.txt out/ 2>/dev/null || true
           cp selected-build-patches.sha256 out/ 2>/dev/null || true
           cp changed-source-paths.txt out/ 2>/dev/null || true
           cp added-source-paths.txt out/ 2>/dev/null || true
@@ -168,7 +226,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu26-clean-baseline
+          name: xnu26-clean-baseline-observe-${{ github.run_id }}
           path: out/
           retention-days: 14
           if-no-files-found: warn
